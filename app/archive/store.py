@@ -880,6 +880,20 @@ class ArchiveStore:
         return (f"EXISTS (SELECT 1 FROM attachments a "
                 f"WHERE a.message_id=m.id AND {inner_sql})"), args
 
+    def _filter_uses_joins(self, node) -> bool:
+        """Return True when a filter references a joined table's columns."""
+        if not isinstance(node, dict):
+            return False
+        field = node.get("field")
+        if field:
+            field = str(field).strip()
+            field = self._QUERY_FIELD_ALIASES.get(field, field)
+            if field in ("channel_name", "guild_name"):
+                return True
+        children = node.get("children") or []
+        return isinstance(children, list) and any(
+            self._filter_uses_joins(child) for child in children)
+
     def _query_where(self, filter_ast=None, *, guild_id=None, channel_id=None,
                      author_id=None, before=None, after=None,
                      include_bots=True) -> tuple[str, list]:
@@ -951,10 +965,26 @@ class ArchiveStore:
             rows = self.conn.execute(sql, page_args).fetchall()
             total = None
             if include_total:
-                count_sql = ("SELECT COUNT(*) FROM messages m "
-                             "LEFT JOIN channels c ON c.id=m.channel_id "
-                             "LEFT JOIN guilds g ON g.id=m.guild_id" + sql_where)
-                total = int(self.conn.execute(count_sql, args).fetchone()[0])
+                # A channel already identifies its guild. Counting with both
+                # filters forces SQLite to read wide message rows because no
+                # index contains both columns. Keep the guild constraint via a
+                # cheap channels lookup instead.
+                count_guild_id = None if (guild_id and channel_id) else guild_id
+                count_where, count_args = self._query_where(
+                    filter_ast, guild_id=count_guild_id, channel_id=channel_id,
+                    author_id=author_id, before=before, after=after,
+                    include_bots=include_bots)
+                if guild_id and channel_id:
+                    count_where += (" AND " if count_where else " WHERE ") + (
+                        "EXISTS (SELECT 1 FROM channels cg "
+                        "WHERE cg.id=m.channel_id AND cg.guild_id=?)")
+                    count_args.append(int(guild_id))
+                count_sql = "SELECT COUNT(*) FROM messages m"
+                if self._filter_uses_joins(filter_ast):
+                    count_sql += (" LEFT JOIN channels c ON c.id=m.channel_id"
+                                  " LEFT JOIN guilds g ON g.id=m.guild_id")
+                count_sql += count_where
+                total = int(self.conn.execute(count_sql, count_args).fetchone()[0])
         has_more = len(rows) > limit
         rows = rows[:limit]
         items = [dict(r) for r in rows]
@@ -1072,25 +1102,30 @@ class ArchiveStore:
         return out
 
     def users(self, guild_id=None, q=None, limit=50) -> list[dict]:
-        where, args = [], []
+        where, args = ["m.author_id IS NOT NULL"], []
         if guild_id:
             where.append("m.guild_id=?")
             args.append(int(guild_id))
+        sql_where = " WHERE " + " AND ".join(where)
+        name_where, name_args = "", []
         if q:
-            where.append("(m.author_name LIKE ? ESCAPE '\\' OR "
-                         "m.author_display_name LIKE ? ESCAPE '\\')")
+            name_where = (" WHERE (u.name LIKE ? ESCAPE '\\' OR "
+                          "u.display_name LIKE ? ESCAPE '\\')")
             like = self._like_value(q)
-            args.extend([like, like])
-        sql_where = (" WHERE " + " AND ".join(where)) if where else ""
+            name_args = [like, like]
         with self._lock:
+            # Aggregate over the author index (author_id, created_ts, id) so
+            # names/avatar metadata come from the small users table instead of
+            # fetching every wide messages row.
             rows = self.conn.execute(
-                "SELECT m.author_id AS id, MAX(m.author_name) AS name, "
-                "MAX(m.author_display_name) AS display_name, "
-                "MAX(m.author_is_bot) AS is_bot, COUNT(*) AS message_count, "
+                "SELECT s.author_id AS id, u.name, u.display_name, u.is_bot, "
+                "s.message_count, s.last_ts FROM ("
+                "SELECT m.author_id AS author_id, COUNT(*) AS message_count, "
                 "MAX(m.created_ts) AS last_ts FROM messages m" + sql_where +
-                (" AND " if sql_where else " WHERE ") + "m.author_id IS NOT NULL "
-                "GROUP BY m.author_id ORDER BY message_count DESC LIMIT ?",
-                args + [max(1, min(int(limit), 200))]).fetchall()
+                " GROUP BY m.author_id) s "
+                "LEFT JOIN users u ON u.id=s.author_id" + name_where +
+                " ORDER BY s.message_count DESC LIMIT ?",
+                args + name_args + [max(1, min(int(limit), 200))]).fetchall()
         return [dict(r) for r in rows]
 
     def heatmap(self, *, guild_id=None, channel_id=None, after=None, before=None,
