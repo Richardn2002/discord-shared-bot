@@ -120,6 +120,12 @@ events. Periodic catch-up defaults to every 60 minutes
 (`archive.sync_interval_minutes`). Use `tools/archive_backfill.py`,
 `tools/archive_status.py`, and `tools/archive_backup.py` for manual work.
 
+On startup the bot also takes one consistent SQLite snapshot and uploads it to
+Nextcloud `backups/`, then repeats every `archive.backup.interval_hours`
+(default 24h). `archive.backup.keep` (default 7) rotates both local and remote
+snapshots; disable the loop with `archive.backup.enabled: false`.
+`tools/archive_backup.py` does the same thing on demand.
+
 The console's **Archive** tab browses channels/threads and messages, supports a
 nested query builder over all message fields (AND/OR/NOT), and shows an hourly /
 daily activity heatmap with clickable hot moments. Attachments stream through the
@@ -129,7 +135,9 @@ under `/api/archive/*`.
 On startup the archive service checks Nextcloud `backups/` for a newer snapshot.
 If another instance ran while this one was offline, it downloads and validates
 that SQLite dump before opening the local DB, then resumes normal incremental
-sync. Disable with `archive.startup_restore: false`.
+sync. Disable with `archive.startup_restore: false`. The automatic backup run
+happens after this restore step, so a freshly booted instance uploads the
+restored-and-current DB rather than overwriting it with stale data.
 
 Projects can query the same archive from handlers through injected functions:
 `archive_search(...)`, `archive_query(filter, ...)`, `archive_context(...)`,

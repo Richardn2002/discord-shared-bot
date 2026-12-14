@@ -33,7 +33,8 @@ config.json includes the `/bot` prefix and must match.
 | full archive reconcile (catch old edits/missed deletes) | `./venv/bin/python tools/archive_reconcile.py --only-channel <id>` or `--guild <id>` or `--all` |
 | reconcile without deleting missing messages | add `--no-prune` |
 | archive stats/quality | `./venv/bin/python tools/archive_status.py --monthly --top 10` |
-| archive backup now | `./venv/bin/python tools/archive_backup.py` |
+| archive backup now | automatic on startup and every `archive.backup.interval_hours` (default 24h); run `./venv/bin/python tools/archive_backup.py` to force one immediately |
+| backup rotation | `archive.backup.keep` (default 7) prunes old local + Nextcloud `backups/` snapshots |
 | startup restore | automatic: if Nextcloud has a newer backup, it is restored before sync; disable with `archive.startup_restore: false` |
 
 ## State machine for project workers

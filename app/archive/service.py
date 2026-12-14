@@ -18,6 +18,7 @@ from typing import Any
 
 from ..config import CONFIG
 from .backfill import BackfillRunner
+from .backup import backup_now
 from .discord_source import DiscordSource
 from .ingest import ArchiveIngestor
 from .nextcloud import NextcloudStore
@@ -195,12 +196,20 @@ class ArchiveService:
         self.event_task: asyncio.Task | None = None
         self.sync_task: asyncio.Task | None = None
         self.periodic_task: asyncio.Task | None = None
+        self.backup_task: asyncio.Task | None = None
+        self.backup_loop_task: asyncio.Task | None = None
         self.sync_lock = asyncio.Lock()
+        self.backup_lock = asyncio.Lock()
         self.running = False
         self.syncing = False
         self.last_sync_ts: float | None = None
         self.last_sync_result: dict | None = None
         self.last_sync_error: str | None = None
+        self.backup_cfg: dict = dict(self.cfg.get("backup") or {})
+        self.backing_up = False
+        self.last_backup_ts: float | None = None
+        self.last_backup_result: dict | None = None
+        self.last_backup_error: str | None = None
 
     async def _restore_newer_remote_backup(self, db_path: Path) -> bool:
         """Before opening the local DB, replace it with a newer Nextcloud
@@ -347,14 +356,40 @@ class ArchiveService:
         interval = float(self.cfg.get("sync_interval_minutes", 0) or 0)
         if interval > 0:
             self.periodic_task = asyncio.create_task(self._periodic(interval))
+        self._start_backup_loop()
         log.info("archive service started (db=%s, nextcloud=%s)",
                  db_path, bool(self.nextcloud))
+
+    # -- periodic Nextcloud backups ---------------------------------------
+    def _start_backup_loop(self) -> None:
+        """Start the backup loop; the first backup runs right after startup."""
+        if not bool(self.backup_cfg.get("enabled", True)):
+            log.info("archive backups disabled (archive.backup.enabled=false)")
+            return
+        if self.nextcloud is None:
+            log.info("archive backups skipped: Nextcloud is not configured")
+            return
+        hours = float(self.backup_cfg.get("interval_hours", 24) or 0)
+        if hours <= 0:
+            log.info("archive backups disabled (archive.backup.interval_hours<=0)")
+            return
+        self.backup_loop_task = asyncio.create_task(
+            self._backup_loop(max(0.25, hours) * 3600.0))
+        log.info("archive backups enabled: initial run now, then every %sh", hours)
+
+    async def _backup_loop(self, interval_seconds: float) -> None:
+        reason = "startup"
+        while True:
+            await self.run_backup(reason=reason)
+            reason = "periodic"
+            await asyncio.sleep(interval_seconds)
 
     async def stop(self) -> None:
         if not self.running:
             return
         self.running = False
-        for task in (self.periodic_task, self.sync_task):
+        for task in (self.periodic_task, self.sync_task,
+                     self.backup_loop_task, self.backup_task):
             if task and not task.done():
                 task.cancel()
         if self.event_task and not self.event_task.done():
@@ -363,13 +398,15 @@ class ArchiveService:
                 await asyncio.wait_for(self.queue.join(), timeout=15)
             except asyncio.TimeoutError:
                 self.event_task.cancel()
-        for task in (self.periodic_task, self.sync_task, self.event_task):
+        for task in (self.periodic_task, self.sync_task, self.event_task,
+                     self.backup_loop_task, self.backup_task):
             if task:
                 try:
                     await task
                 except (asyncio.CancelledError, Exception):
                     pass
         self.periodic_task = self.sync_task = self.event_task = None
+        self.backup_loop_task = self.backup_task = None
         if self.ingestor:
             await self.ingestor.__aexit__(None, None, None)
             self.ingestor = None
@@ -388,6 +425,17 @@ class ArchiveService:
             "syncing": self.syncing,
             "last_sync_ts": self.last_sync_ts,
             "last_sync_error": self.last_sync_error,
+            "backup": {
+                "enabled": bool(self.backup_cfg.get("enabled", True))
+                and self.nextcloud is not None
+                and float(self.backup_cfg.get("interval_hours", 24) or 0) > 0,
+                "interval_hours": self.backup_cfg.get("interval_hours"),
+                "keep": self.backup_cfg.get("keep"),
+                "backing_up": self.backing_up,
+                "last_backup_ts": self.last_backup_ts,
+                "last_backup_error": self.last_backup_error,
+                "last_backup_result": self.last_backup_result,
+            },
         }
         if self.store:
             try:
@@ -486,6 +534,45 @@ class ArchiveService:
         while True:
             await asyncio.sleep(max(60.0, interval_minutes * 60.0))
             await self._run_sync(reason="periodic")
+
+    async def run_backup(self, reason: str = "manual") -> dict | None:
+        """Snapshot the DB and upload it to Nextcloud (never raises)."""
+        if not self.nextcloud or not self.store:
+            return None
+        db_path = CONFIG.archive_dir / str(self.cfg.get("database", "archive.db"))
+        out_dir = CONFIG.archive_dir / "backups"
+        keep = int(self.backup_cfg.get("keep", 7) or 0)
+        async with self.backup_lock:
+            self.backing_up = True
+            started = time.time()
+            try:
+                log.info("archive %s backup starting", reason)
+                result = await backup_now(db_path, out_dir,
+                                          _nextcloud_config(self.cfg), keep,
+                                          upload=True)
+                result["reason"] = reason
+                result["elapsed_seconds"] = round(time.time() - started, 1)
+                self.last_backup_ts = time.time()
+                self.last_backup_result = result
+                self.last_backup_error = None
+                log.info("archive %s backup finished: %s", reason,
+                         result["snapshot"])
+                return result
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                self.last_backup_error = str(e)
+                self.last_backup_ts = time.time()
+                log.exception("archive %s backup failed", reason)
+                return None
+            finally:
+                self.backing_up = False
+
+    def trigger_backup(self, reason: str = "manual") -> asyncio.Task | None:
+        if not self.running or not self.nextcloud:
+            return None
+        self.backup_task = asyncio.create_task(self.run_backup(reason=reason))
+        return self.backup_task
 
     def trigger_sync(self, reason: str = "manual") -> asyncio.Task | None:
         if not self.running:

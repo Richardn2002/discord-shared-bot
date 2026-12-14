@@ -130,13 +130,14 @@ app/archive/
   ingest.py         # shared message/attachment ingestion, dedupe, blob upload,
                     #   edit/delete cleanup
   backfill.py       # discovery + incremental scan + optional full reconcile
+  backup.py         # SQLite snapshot -> zstd -> Nextcloud, local/remote rotation
   service.py        # live integration owned by the FastAPI lifespan
   explorer.py       # shared read-only result shaping + query facade for web/workers
 tools/
   archive_backfill.py   # incremental or forced catch-up CLI
   archive_reconcile.py  # manual full reconcile CLI
   archive_status.py     # stats / data-quality CLI
-  archive_backup.py     # consistent SQLite snapshot -> zstd -> Nextcloud
+  archive_backup.py     # manual run of the same snapshot -> zstd -> Nextcloud path
 archive/              # gitignored local runtime data
   archive.db          # SQLite + FTS5 trigram index
   cache/              # optional local blob cache
@@ -162,8 +163,14 @@ Relevant `archive` keys (see `config.example.json`): `enabled`, `dir`,
 `max_concurrent_jobs`, `sync_on_startup`, `startup_restore`,
 `sync_interval_minutes`,
 `download_attachments`, `download_direct_links`, `nextcloud` (`enabled`, `url`,
-`username`, `app_password`, `base_path`, `verify_tls`, ...), and backup settings.
-The running platform reads Nextcloud credentials from `config.json` only; the
+`username`, `app_password`, `base_path`, `verify_tls`, ...), and `backup`
+(`enabled`, `interval_hours`, `keep`). `backup.enabled` (default true) makes the
+service take one SQLite snapshot on startup and upload it to
+`<base_path>/backups/`, then repeat every `interval_hours` (default 24; `<= 0`
+disables). `backup.keep` (default 7) prunes old local and remote snapshots.
+Snapshots are named per UTC day, so a restart on the same day replaces that
+day's snapshot. The running platform reads Nextcloud credentials from
+`config.json` only; the
 repo-root `DISCORD_TOKEN` file is for standalone tools and is not read by the
 bot. `.secrets/` is dev-only fallback for tools and does not need to be copied to
 the VPS if `config.json` contains everything.
@@ -199,6 +206,13 @@ Useful read/query methods already present:
 - Startup then runs an incremental catch-up scan, and live gateway
   create/edit/delete events are applied in order. Periodic incremental sync
   defaults to 60 min.
+- Startup also starts the backup loop (`ArchiveService._backup_loop`): one
+  snapshot/upload immediately after the restore step, then every
+  `archive.backup.interval_hours`. Snapshot names are date-only, so repeated
+  restarts within a day overwrite the same remote object; `backup.keep` prunes
+  local `archive/backups/` and remote `<base_path>/backups/`. Backups are
+  skipped when Nextcloud is disabled or `backup.enabled`/`interval_hours` is
+  off. Status is exposed as `archive.backup.*` in `GET /api/status`.
 - `projects_enabled: false` suppresses project dispatch only; archiving continues.
 - Edits compare `edited_ts`, so stale backfill cannot overwrite a newer edit.
 - Deleted message IDs get tombstones so a later backfill cannot resurrect them.
